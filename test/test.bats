@@ -162,3 +162,86 @@ roundtrip() {
     [ ! -e "$out/LICENSE" ]
     [ ! -e "$out/lossy" ]
 }
+
+# make a directory of about 21 MB with awkward contents in "$src/$1"
+make_project() {
+    local d="$src/$1"
+    mkdir -p "$d/.git/objects" "$d/node_modules/a" "$d/sub dir/empty"
+    head -c 7000000 /dev/urandom > "$d/.git/objects/pack"
+    head -c 13000000 /dev/urandom > "$d/node_modules/a/blob"
+    echo hidden > "$d/.env"
+    echo x > "$d/-dash file.txt"
+    printf '#!/bin/sh\n' > "$d/sub dir/run.sh"
+    chmod 755 "$d/sub dir/run.sh"
+    ln -s 'sub dir/run.sh' "$d/link"
+}
+
+@test "directory roundtrip: own chunks for .git and big directories, 9 MB limit, renamed videos" {
+    make_project "my proj.v1"
+    run ./binary2video "$src/my proj.v1/"
+    [ "$status" -eq 0 ]
+    [ "$output" = "$src/my proj.v1.videos" ]
+    # .git: 2 chunks, node_modules: 3, everything else: 1
+    [ "$(find "$output" -name '*.git.*-of-2.mp4' | wc -l)" -eq 2 ]
+    [ "$(find "$output" -name '*.node_modules.*-of-3.mp4' | wc -l)" -eq 3 ]
+    [ "$(find "$output" -name '*.files.1-of-1.mp4' | wc -l)" -eq 1 ]
+    [ "$(find "$output" -type f -size +9000000c | wc -l)" -eq 0 ]
+
+    # LinkedIn-style names, in an order unrelated to the chunks
+    local i=9 f
+    for f in "$output"/*; do mv "$f" "$out/download_$i.mp4"; i=$((i - 1)); done
+    cp "$out/download_9.mp4" "$out/download_9 (1).mp4"   # downloaded twice
+    echo unrelated > "$out/holiday.mp4"
+    run ./video2binary "$out"
+    [ "$status" -eq 0 ]
+    [ "${lines[${#lines[@]}-1]}" = "$out/my proj.v1" ]
+    diff -r "$src/my proj.v1" "$out/my proj.v1"
+    [ -x "$out/my proj.v1/sub dir/run.sh" ]
+    [ -d "$out/my proj.v1/sub dir/empty" ]
+    [ "$(readlink "$out/my proj.v1/link")" = 'sub dir/run.sh' ]
+    [ -z "$(find "$out" -name '.video2binary*')" ]
+}
+
+@test "a missing video is reported and nothing is restored" {
+    mkdir -p "$src/p/.git"
+    echo a > "$src/p/.git/HEAD"
+    echo b > "$src/p/b"
+    ./binary2video "$src/p"
+    rm "$src/p.videos/"*0002-of-0002*
+    run ./video2binary "$src/p.videos"
+    [ "$status" -eq 8 ]
+    [[ "$output" == *"missing or damaged videos: 2 (of 2)"* ]]
+    [ ! -e "$src/p.videos/p" ]
+}
+
+@test "restores several directories, including dotted names, from one folder" {
+    mkdir "$src/.dot" "$src/b"
+    echo 1 > "$src/.dot/x"
+    echo 2 > "$src/b/y"
+    ./binary2video "$src/.dot"
+    ./binary2video "$src/b"
+    mv "$src/.dot.videos/".dot* "$out/dot.mp4"
+    mv "$src/b.videos/"* "$out/"
+    run ./video2binary "$out"
+    [ "$status" -eq 0 ]
+    diff -r "$src/.dot" "$out/.dot"
+    diff -r "$src/b" "$out/b"
+}
+
+@test "refuses an empty directory and existing output directories" {
+    mkdir "$src/d"
+    run ./binary2video "$src/d"
+    [ "$status" -eq 4 ]
+    echo 1 > "$src/d/x"
+    ./binary2video "$src/d"
+    run ./binary2video "$src/d"
+    [ "$status" -eq 5 ]
+    ./video2binary "$src/d.videos"
+    run ./video2binary "$src/d.videos"
+    [ "$status" -eq 5 ]
+}
+
+@test "a folder without directory chunks is an error" {
+    run ./video2binary "$out"
+    [ "$status" -eq 7 ]
+}
