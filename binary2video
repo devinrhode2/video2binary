@@ -1,32 +1,50 @@
 #!/usr/bin/env bash
+# Convert a binary file into a lossless video. Works on macOS and Linux.
+#
+# The output is written next to the input, with the same name and a video
+# extension: foo.zip -> foo.mp4 (h264/vp9) or foo.mkv (ffv1/ffv1l3).
 
 usage_and_exit () {
-    echo "Usage: binary2video [-f fps] [-w width] [-h height] [-c (vp9 | h264 | ffv1 | ffv1l3)] [-v] infile outfile"
-    echo "  Defaults: fps=1 width=320 height=240 codec=vp9"
-    exit $1
+    echo "Usage: binary2video [-f fps] [-w width] [-h height] [-c (h264 | vp9 | ffv1 | ffv1l3)] [-v] infile"
+    echo "  Defaults: fps=1 width=320 height=240 codec=h264"
+    echo "  Writes infile with its extension replaced: foo.zip -> foo.mp4 (foo.mkv for ffv1/ffv1l3)"
+    exit "$1"
 }
-check_executable_or_exit() {
-    if [ ! -x $1 ]; then
-        echo "error: no $(basename $1) at $gzip"
+find_executable_or_exit() {
+    local path
+    path=$(command -v "$1")
+    if [ -z "$path" ]; then
+        echo "error: $1 not found in PATH" >&2
         exit 2
+    fi
+    echo "$path"
+}
+file_size() {
+    wc -c < "$1" | tr -d ' '
+}
+file_md5() {
+    if command -v md5sum >/dev/null; then
+        md5sum "$1" | cut -d' ' -f1
+    else
+        md5 -q "$1"
     fi
 }
 
-if [ \( $# -eq 1 \) -a \( "$1" = '--help' \) ]; then
+if [ $# -eq 1 ] && [ "$1" = '--help' ]; then
     usage_and_exit 0
 fi
 
 # check needed binaries
-gzip=/usr/bin/gzip
-check_executable_or_exit $gzip
-ffmpeg=/usr/bin/ffmpeg
-check_executable_or_exit $ffmpeg
+gzip=$(find_executable_or_exit gzip) || exit 2
+ffmpeg=$(find_executable_or_exit ffmpeg) || exit 2
 
 # check parameters
 width=320
 height=240
 framerate=1
-codec=vp9
+# h264 (libx264rgb, qp 0) is lossless and is passed through LinkedIn untouched;
+# LinkedIn transcodes vp9 uploads lossily and rejects ffv1.
+codec=h264
 verbose=0
 while getopts 'f:w:h:c:v' option; do
     case "$option" in
@@ -38,89 +56,93 @@ while getopts 'f:w:h:c:v' option; do
     ?) usage_and_exit 1;;
     esac
 done
-shift $(($OPTIND - 1))
+shift $((OPTIND - 1))
 
-# verify codec
+# verify codec and pick the container
 case "$codec" in
-    h264) ;;
-    vp9) ;;
-    ffv1) ;;
-    ffv1l3) ;;
+    h264|vp9) extension=mp4;;
+    ffv1|ffv1l3) extension=mkv;;
     *)
-        echo "error: unknown codec '$codec'"
+        echo "error: unknown codec '$codec'" >&2
         usage_and_exit 3
         ;;
 esac
 
-if [ $# != 2 ]; then
+if [ $# != 1 ]; then
     usage_and_exit 1
 fi
-if [ ! -r "$1" ]; then
-    echo "error: file '$1' does not exist or is not readable"
+if [ ! -f "$1" ] || [ ! -r "$1" ]; then
+    echo "error: file '$1' does not exist or is not readable" >&2
     exit 4
 fi
+
+infile="$1"
+dir=$(dirname "$infile")
+base=$(basename "$infile")
+stem="${base%.*}"
+if [ -z "$stem" ]; then
+    stem="$base"   # dotfile such as .bashrc
+fi
+outfile="${dir}/${stem}.${extension}"
+
+if [ "$outfile" -ef "$infile" ]; then
+    echo "error: output '$outfile' would overwrite the input file" >&2
+    exit 5
+fi
+if [ -e "$outfile" ]; then
+    echo "error: '$outfile' already exists; move or delete it first" >&2
+    exit 5
+fi
+
 if [ $verbose = 1 ]; then
     echo "parameters: fps=$framerate width=$width height=$height codec=$codec"
 fi
 
-tmpfile_gzipped=$(mktemp --tmpdir binary2video.gz.XXXXXXXXXX)
-tmpfile_padded=$(mktemp --tmpdir binary2video.padded.XXXXXXXXXX)
+tmpfile_gzipped=$(mktemp "${TMPDIR:-/tmp}/binary2video.gz.XXXXXXXXXX")
+tmpfile_padded=$(mktemp "${TMPDIR:-/tmp}/binary2video.padded.XXXXXXXXXX")
+trap 'rm -f "${tmpfile_gzipped}" "${tmpfile_padded}"' EXIT
 
-infile="$1"
-outfile="$2"
 pixel_format=rgb24
-blocksize=$(($width * $height * 3))
+blocksize=$((width * height * 3))
 if [ $verbose = 1 ]; then
     echo "blocksize is $blocksize bytes"
-    echo -n "input file MD5: "
-    md5sum "${infile}" | cut -d\  -f1
+    echo "input file MD5: $(file_md5 "${infile}")"
 fi
 
-$gzip --fast --to-stdout "${infile}" > ${tmpfile_gzipped}
-size_gzipped=$(stat --format=%s ${tmpfile_gzipped})
+# gzip stores the original file name, which video2binary uses to restore it
+"$gzip" --fast --to-stdout "${infile}" > "${tmpfile_gzipped}" || exit 6
+size_gzipped=$(file_size "${tmpfile_gzipped}")
 if [ $verbose = 1 ]; then
     echo "gzipped file has $size_gzipped bytes"
 fi
 
-padding_needed=$(($blocksize - ($size_gzipped % $blocksize)))
+padding_needed=$(( (blocksize - (size_gzipped % blocksize)) % blocksize ))
 if [ $verbose = 1 ]; then
     echo "padding needed: $padding_needed bytes"
 fi
 
-(cat ${tmpfile_gzipped}; dd if=/dev/zero bs=$padding_needed count=1 status=none) >> ${tmpfile_padded}
-size_padded=$(stat --format=%s ${tmpfile_padded})
+cp "${tmpfile_gzipped}" "${tmpfile_padded}"
+if [ "$padding_needed" -gt 0 ]; then
+    head -c "$padding_needed" /dev/zero >> "${tmpfile_padded}"
+fi
 if [ $verbose = 1 ]; then
-    echo "padded file has $size_padded bytes"
+    echo "padded file has $(file_size "${tmpfile_padded}") bytes"
 fi
 
-if [ $codec = "vp9" ]; then
-    $ffmpeg -y -hide_banner -loglevel error \
-        -f rawvideo -pixel_format $pixel_format -video_size "${width}x${height}" -framerate ${framerate} -i "${tmpfile_padded}" \
-        -c:v libvpx-vp9 -lossless 1 \
-        "${outfile}"
-elif [ $codec = "h264" ]; then
-    $ffmpeg -y -hide_banner -loglevel error \
-        -f rawvideo -pixel_format $pixel_format -video_size "${width}x${height}" -framerate ${framerate} -i "${tmpfile_padded}" \
-        -c:v libx264rgb -preset ultrafast -qp 0 \
-        "${outfile}"
-elif [ $codec = "ffv1" ]; then
-    $ffmpeg -y -hide_banner -loglevel error \
-        -f rawvideo -pixel_format $pixel_format -video_size "${width}x${height}" -framerate ${framerate} -i "${tmpfile_padded}" \
-        -c:v ffv1 -level 1 -coder 1 -context 1 -g 1 \
-        "${outfile}"
-elif [ $codec = "ffv1l3" ]; then
-    $ffmpeg -y -hide_banner -loglevel error \
-        -f rawvideo -pixel_format $pixel_format -video_size "${width}x${height}" -framerate ${framerate} -i "${tmpfile_padded}" \
-        -c:v ffv1 -level 3 -threads 8 -coder 1 -context 1 -g 1 -slices 24 -slicecrc 1 \
-        "${outfile}"
-else
-    echo "error: unknown codec '$codec'"
-    usage_and_exit 5
+input_args=(-f rawvideo -pixel_format "$pixel_format" -video_size "${width}x${height}" -framerate "${framerate}" -i "${tmpfile_padded}")
+case "$codec" in
+    h264)   codec_args=(-c:v libx264rgb -preset ultrafast -qp 0);;
+    vp9)    codec_args=(-c:v libvpx-vp9 -lossless 1);;
+    ffv1)   codec_args=(-c:v ffv1 -level 1 -coder 1 -context 1 -g 1);;
+    ffv1l3) codec_args=(-c:v ffv1 -level 3 -threads 8 -coder 1 -context 1 -g 1 -slices 24 -slicecrc 1);;
+esac
+
+if ! "$ffmpeg" -n -hide_banner -loglevel error "${input_args[@]}" "${codec_args[@]}" "${outfile}"; then
+    echo "error: ffmpeg failed to encode '${infile}'" >&2
+    exit 7
 fi
 
 if [ $verbose = 1 ]; then
-    echo "output file has $(stat --format=%s "${outfile}") bytes"
+    echo "output file has $(file_size "${outfile}") bytes"
 fi
-
-rm ${tmpfile_gzipped}
-rm ${tmpfile_padded}
+echo "${outfile}"
