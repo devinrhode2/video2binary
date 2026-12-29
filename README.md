@@ -8,14 +8,15 @@ This fork:
 * **defaults to lossless h.264** (`libx264rgb`, qp 0). Unlike VP9 (the upstream default), these videos survive LinkedIn messaging uploads byte-for-byte; LinkedIn re-encodes VP9 lossily (H.264 4:2:0, crf 28), which destroys the data, and rejects FFV1;
 * **takes only the input file**. The output is written next to it with the same name and a different extension, and `video2binary` restores the original file name (stored by gzip inside the video);
 * **runs on macOS and Linux** (finds `ffmpeg`/`gzip` in `PATH`, no GNU-only `stat`/`mktemp`/`md5sum`);
-* **never overwrites** an existing file.
+* **never overwrites** an existing file;
+* **splits directories** into videos of at most 9 MB, and puts them back together.
 
 ## Usage
 
 ### binary2video
 
 ```
-binary2video [-f fps] [-w width] [-h height] [-c codec] [-v] infile
+binary2video [-f fps] [-w width] [-h height] [-c codec] [-v] (infile | directory)
 
 -f fps      Set framerate, i.e. frames per second; default 1.
 
@@ -30,12 +31,14 @@ binary2video [-f fps] [-w width] [-h height] [-c codec] [-v] infile
 infile      The binary file to convert. The video is written next to it with the
             extension replaced: foo.zip -> foo.mp4 (h264, vp9) or foo.mkv (ffv1,
             ffv1l3). The path of the video is printed on success.
+
+directory   Split a whole directory into videos: foo/ -> foo.videos/.
 ```
 
 ### video2binary
 
 ```
-video2binary [-v] infile
+video2binary [-v] (infile | folder)
 
 -v          Be verbose.
 
@@ -43,6 +46,9 @@ infile      The video file to restore from. The original file is written next to
             it under its original name (foo.mp4 -> foo.zip), even if the video was
             renamed. If the video carries no name, the extension is dropped
             (foo.mp4 -> foo). The path of the restored file is printed on success.
+
+folder      A folder with the videos of one or more directories. Each directory is
+            restored inside it: foo.videos/ -> foo.videos/foo/.
 ```
 
 Both refuse to overwrite an existing file; move or delete it first.
@@ -64,6 +70,29 @@ Send `backup.mp4` somewhere, then on the other side restore `backup.zip` from it
     video2binary backup.mp4
 
 Verify the original and the restored file are identical (macOS: `md5`, Linux: `md5sum`).
+
+### Directories
+
+    binary2video my-repo            # writes my-repo.videos/
+    video2binary my-repo.videos     # restores my-repo.videos/my-repo/
+
+`.git`, and every other top-level directory over 9 MB (such as `node_modules`), gets its own
+group of videos. Everything else shares one group. A group is a `.tgz`, cut into as many
+videos as it needs, for example:
+
+    my-repo.0001-of-0004.git.1-of-2.mp4
+    my-repo.0002-of-0004.git.2-of-2.mp4
+    my-repo.0003-of-0004.node_modules.1-of-1.mp4
+    my-repo.0004-of-0004.files.1-of-1.mp4
+
+Everything is included, also ignored files and secrets such as `.env`.
+
+These names are stored inside the videos too, so restoring works when a download renamed
+them, and unrelated videos in the folder are skipped. All videos of a directory are needed:
+if one is missing or was re-encoded, `video2binary` says which and restores nothing.
+
+A video holds about 5.6 MB of compressed data, because lossless h.264 makes such data
+about 1.57 times larger.
 
 ### Example with parameters
 
