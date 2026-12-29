@@ -4,10 +4,14 @@
 # The file is written next to the video under its original name, which
 # binary2video stored in the gzip header (foo.mp4 -> foo.zip). If the header
 # has no name, the video's extension is simply dropped (foo.mp4 -> foo).
+#
+# Given a folder of videos made from a directory, it puts the directory back
+# together inside that folder: foo.videos/ -> foo.videos/foo/
 
 usage_and_exit () {
-    echo "Usage: video2binary [-v] infile"
+    echo "Usage: video2binary [-v] (infile | folder)"
     echo "  Restores the original file (name taken from the video) next to infile"
+    echo "  A folder of videos made from a directory is restored to that directory, inside the folder"
     exit "$1"
 }
 find_executable_or_exit() {
@@ -46,6 +50,104 @@ gzip_original_name() {
     tail -c +$(( offset + 1 )) "$file" | head -c 1024 | LC_ALL=C tr '\0' '\n' | LC_ALL=C head -n 1
 }
 
+# matches the chunk names binary2video stores; see encode_directory there
+chunk_pattern='^(.+)\.([0-9]{4})-of-([0-9]{4})\.([A-Za-z0-9_-]+)\.([0-9]+)-of-([0-9]+)\.tgz$'
+
+# Restore every directory whose chunks are among the videos in folder $1.
+# Other videos are skipped, so this also works on a downloads folder.
+decode_folder() {
+    local folder video chunk name set found=0
+    folder=$(cd "$1" && pwd) || exit 4
+    # inside the folder, so the final mv stays on one file system
+    work=$(mktemp -d "$folder/.video2binary.XXXXXXXXXX") || exit 6
+    trap 'rm -rf "$work"' EXIT
+    shopt -s dotglob   # directory names can start with a dot
+    mkdir "$work/in" "$work/sets"
+
+    for video in "$folder"/*.mp4 "$folder"/*.mkv; do
+        [ -f "$video" ] || continue
+        # look at the first frame only: other videos could be huge when decoded
+        "$ffmpeg" -y -hide_banner -loglevel quiet -i "$video" -frames:v 1 \
+            -f rawvideo -pix_fmt rgb24 "$work/head" </dev/null
+        chunk=''
+        [ -f "$work/head" ] && chunk=$(gzip_original_name "$work/head")
+        rm -f "$work/head"
+        if ! [[ "$chunk" =~ $chunk_pattern ]] || [[ "$chunk" == */* ]]; then
+            echo "skipping '$(basename "$video")': not a readable directory chunk" >&2
+            continue
+        fi
+        name="${BASH_REMATCH[1]}"
+        if [ "$name" = . ] || [ "$name" = .. ]; then
+            continue
+        fi
+        ln -s "$video" "$work/in/video"
+        "${BASH_SOURCE[0]}" "$work/in/video" >/dev/null || exit $?
+        rm "$work/in/video"
+        mkdir -p "$work/sets/$name"
+        if [ -e "$work/sets/$name/$chunk" ] && ! cmp -s "$work/in/$chunk" "$work/sets/$name/$chunk"; then
+            echo "error: two different videos contain '$chunk'; keep only one backup of '$name' in the folder" >&2
+            exit 8
+        fi
+        mv -f "$work/in/$chunk" "$work/sets/$name/$chunk"
+        found=1
+    done
+    if [ $found = 0 ]; then
+        echo "error: no directory chunks found in '$folder'" >&2
+        exit 7
+    fi
+    # names can start with a dot (.dotfiles)
+    while IFS= read -r -d '' set; do
+        join_chunks "$set"
+    done < <(find "$work/sets" -mindepth 1 -maxdepth 1 -print0)
+}
+# Check that the chunks in directory $1 are complete and unpack them.
+join_chunks() {
+    local set="$1" name chunk file total='' expected=1 missing='' out group
+    name=$(basename "$set")
+    if [ -e "$folder/$name" ]; then
+        echo "error: '$folder/$name' already exists; move or delete it first" >&2
+        exit 5
+    fi
+    out="$work/out"
+    mkdir "$out" "$work/groups"
+    # sorted by name, which is chunk order
+    while IFS= read -r -d '' file; do
+        chunk=$(basename "$file")
+        [[ "$chunk" =~ $chunk_pattern ]]
+        if [ -n "$total" ] && [ "$total" != "${BASH_REMATCH[3]}" ]; then
+            echo "error: the folder mixes videos from different backups of '$name'" >&2
+            exit 8
+        fi
+        total="${BASH_REMATCH[3]}"
+        while [ "$expected" -lt "$((10#${BASH_REMATCH[2]}))" ]; do
+            missing="$missing $expected"
+            expected=$((expected + 1))
+        done
+        expected=$((expected + 1))
+        # chunk number minus part number is the same for a whole group
+        group=$((10#${BASH_REMATCH[2]} - 10#${BASH_REMATCH[5]}))
+        cat "$file" >> "$work/groups/$group" || exit 6
+        rm "$file"
+    done < <(for file in "$set"/*; do [ -e "$file" ] && printf '%s\0' "$file"; done)
+    while [ "$expected" -le "$((10#$total))" ]; do
+        missing="$missing $expected"
+        expected=$((expected + 1))
+    done
+    if [ -n "$missing" ]; then
+        echo "error: '$name' is incomplete, missing or damaged videos:$missing (of $((10#$total)))" >&2
+        exit 8
+    fi
+    for group in "$work"/groups/*; do
+        if ! (set -o pipefail; "$gzip" -d -c < "$group" | tar -C "$out" -xpf -); then
+            echo "error: could not unpack '$name'; are the videos from different backups?" >&2
+            exit 7
+        fi
+    done
+    mv "$out" "$folder/$name" || exit 6
+    rm -rf "$work/groups"
+    echo "$folder/$name"
+}
+
 if [ $# -eq 1 ] && [ "$1" = '--help' ]; then
     usage_and_exit 0
 fi
@@ -66,6 +168,10 @@ shift $((OPTIND - 1))
 
 if [ $# != 1 ]; then
     usage_and_exit 1
+fi
+if [ -d "$1" ]; then
+    decode_folder "$1"
+    exit 0
 fi
 if [ ! -f "$1" ] || [ ! -r "$1" ]; then
     echo "error: file '$1' does not exist or is not readable" >&2
