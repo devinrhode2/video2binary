@@ -3,11 +3,20 @@
 #
 # The output is written next to the input, with the same name and a video
 # extension: foo.zip -> foo.mp4 (h264/vp9) or foo.mkv (ffv1/ffv1l3).
+#
+# A directory becomes a folder of videos, foo/ -> foo.videos/, each at most
+# 9 MB. See encode_directory below.
+
+max_video_bytes=9000000
+# Lossless h264 makes incompressible data about 1.57 times larger, so this is
+# the most compressed data that safely fits in a video of max_video_bytes.
+chunk_bytes=5600000
 
 usage_and_exit () {
-    echo "Usage: binary2video [-f fps] [-w width] [-h height] [-c (h264 | vp9 | ffv1 | ffv1l3)] [-v] infile"
+    echo "Usage: binary2video [-f fps] [-w width] [-h height] [-c (h264 | vp9 | ffv1 | ffv1l3)] [-v] (infile | directory)"
     echo "  Defaults: fps=1 width=320 height=240 codec=h264"
     echo "  Writes infile with its extension replaced: foo.zip -> foo.mp4 (foo.mkv for ffv1/ffv1l3)"
+    echo "  A directory is split into videos of at most 9 MB: foo/ -> foo.videos/"
     exit "$1"
 }
 find_executable_or_exit() {
@@ -28,6 +37,102 @@ file_md5() {
     else
         md5 -q "$1"
     fi
+}
+
+# Pack the entries of $root listed (NUL-separated) in file $2 into a .tgz and
+# split it into $work/parts/<group number>.<label>.<part>
+pack_group() {
+    local label="$1" list="$2"
+    group=$((group + 1))
+    if ! (set -o pipefail
+        COPYFILE_DISABLE=1 tar -C "$root" --null -T "$list" -cf - | "$gzip" -c |
+            split -b "$chunk_bytes" -a 4 - "$work/parts/$(printf '%04d' "$group").$label."); then
+        echo "error: could not archive '$root' ($label)" >&2
+        exit 6
+    fi
+}
+# Encode directory $1 into <directory>.videos/. .git and every top-level
+# directory over 9 MB get their own group of videos; everything else shares
+# one. Each group is a .tgz, cut into chunks that are named
+#   <directory>.<n>-of-<total>.<label>.<part>-of-<parts>.tgz
+# That name is stored inside the video, so video2binary can put the chunks
+# back together even if the videos were renamed.
+encode_directory() {
+    local root name outdir group=0 entry base label parts part total n=0 k count prefix video size
+    root=$(cd "$1" && pwd) || exit 4
+    name=$(basename "$root")
+    if [ "$root" = / ]; then
+        echo "error: refusing to encode /" >&2
+        exit 4
+    fi
+    outdir="$(dirname "$root")/${name}.videos"
+    if [ -e "$outdir" ]; then
+        echo "error: '$outdir' already exists; move or delete it first" >&2
+        exit 5
+    fi
+    work=$(mktemp -d "${TMPDIR:-/tmp}/binary2video.dir.XXXXXXXXXX") || exit 6
+    trap 'rm -rf "$work"' EXIT
+    shopt -s dotglob   # directory names can start with a dot
+    mkdir "$work/parts" "$work/chunks" "$work/videos"
+
+    : > "$work/rest"
+    while IFS= read -r -d '' entry; do
+        base="${entry#./}"
+        if [ -d "$root/$base" ] && [ ! -L "$root/$base" ] &&
+            { [ "$base" = .git ] || [ "$(du -sk "$root/$base" | cut -f1)" -gt $((max_video_bytes / 1000)) ]; }; then
+            printf '%s\0' "$entry" > "$work/list"
+            label=$(printf '%s' "${base#.}" | LC_ALL=C tr -c 'A-Za-z0-9_-' '_')
+            pack_group "$label" "$work/list"
+        else
+            printf '%s\0' "$entry" >> "$work/rest"
+        fi
+    done < <(cd "$root" && find . -mindepth 1 -maxdepth 1 -print0)
+    if [ -s "$work/rest" ]; then
+        pack_group files "$work/rest"
+    fi
+
+    parts=("$work"/parts/*)
+    if [ ! -e "${parts[0]}" ]; then
+        echo "error: directory '$root' is empty" >&2
+        exit 4
+    fi
+    total=${#parts[@]}
+    if [ "$total" -gt 9999 ]; then
+        echo "error: '$root' needs more than 9999 videos" >&2
+        exit 6
+    fi
+    prefix=''
+    for part in "${parts[@]}"; do
+        n=$((n + 1))
+        if [ "${part%.*}" != "$prefix" ]; then
+            prefix="${part%.*}"
+            label="${prefix##*.}"
+            count=$(find "$work/parts" -name "$(basename "$prefix").*" | wc -l | tr -d ' ')
+            k=0
+        fi
+        k=$((k + 1))
+        mv "$part" "$work/chunks/$(printf '%s.%04d-of-%04d.%s.%d-of-%d.tgz' "$name" "$n" "$total" "$label" "$k" "$count")" || exit 6
+    done
+
+    for part in "$work"/chunks/*; do
+        if ! video=$("${BASH_SOURCE[0]}" "${options[@]}" "$part"); then
+            echo "error: could not encode '$(basename "$part")'" >&2
+            exit 7
+        fi
+        size=$(file_size "$video")
+        if [ "$size" -gt "$max_video_bytes" ]; then
+            echo "error: '$(basename "$video")' has $size bytes, over the limit of $max_video_bytes" >&2
+            exit 8
+        fi
+        mv "$video" "$work/videos/" || exit 6
+        rm "$part"
+        if [ $verbose = 1 ]; then
+            echo "$(basename "$video"): $size bytes"
+        fi
+    done
+    # only a complete set of videos ever appears under the final name
+    mv "$work/videos" "$outdir" || exit 6
+    echo "$outdir"
 }
 
 if [ $# -eq 1 ] && [ "$1" = '--help' ]; then
@@ -70,6 +175,11 @@ esac
 
 if [ $# != 1 ]; then
     usage_and_exit 1
+fi
+if [ -d "$1" ]; then
+    options=(-f "$framerate" -w "$width" -h "$height" -c "$codec")
+    encode_directory "$1"
+    exit 0
 fi
 if [ ! -f "$1" ] || [ ! -r "$1" ]; then
     echo "error: file '$1' does not exist or is not readable" >&2
