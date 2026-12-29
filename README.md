@@ -2,14 +2,20 @@
 [![GitHub Workflow Status](https://github.com/hbhbnr/binary2video/actions/workflows/codequality.yml/badge.svg)](https://github.com/hbhbnr/binary2video/actions/workflows/codequality.yml)
 
 # binary2video
-Convert binary files to videos, e.g. MP4/WebM/AVI/MKV, and back, with the help of [FFmpeg](https://ffmpeg.org/). Supports h.264, VP9, FFV1 level 1 and 3 video codecs.
+Convert binary files to videos and back, with the help of [FFmpeg](https://ffmpeg.org/). Supports h.264, VP9, FFV1 level 1 and 3 video codecs, all lossless.
+
+This fork:
+* **defaults to lossless h.264** (`libx264rgb`, qp 0). Unlike VP9 (the upstream default), these videos survive LinkedIn messaging uploads byte-for-byte; LinkedIn re-encodes VP9 lossily (H.264 4:2:0, crf 28), which destroys the data, and rejects FFV1;
+* **takes only the input file**. The output is written next to it with the same name and a different extension, and `video2binary` restores the original file name (stored by gzip inside the video);
+* **runs on macOS and Linux** (finds `ffmpeg`/`gzip` in `PATH`, no GNU-only `stat`/`mktemp`/`md5sum`);
+* **never overwrites** an existing file.
 
 ## Usage
 
 ### binary2video
 
 ```
-binary2video [-f fps] [-w width] [-h height] [-v] infile outfile
+binary2video [-f fps] [-w width] [-h height] [-c codec] [-v] infile
 
 -f fps      Set framerate, i.e. frames per second; default 1.
 
@@ -17,82 +23,69 @@ binary2video [-f fps] [-w width] [-h height] [-v] infile outfile
 
 -h height   Set height, default 240.
 
--c codec    Set video codec: h264, vp9, ffv1, or ffv1l3. Default is vp9.
+-c codec    Set video codec: h264, vp9, ffv1, or ffv1l3. Default is h264.
 
 -v          Be verbose.
 
-infile      The name and path of the binary file which should be converted into
-            a video.
-
-outfile     The name and path of the video file which should be created. The suffix
-            of the file will determine the video container type. The container must
-            be supported by FFmpeg, for example .mp4, .webm, .avi, .mkv, etc. Not
-            all video codecs work with all container formats, though.
+infile      The binary file to convert. The video is written next to it with the
+            extension replaced: foo.zip -> foo.mp4 (h264, vp9) or foo.mkv (ffv1,
+            ffv1l3). The path of the video is printed on success.
 ```
 
 ### video2binary
 
 ```
-video2binary [-v] infile outfile
+video2binary [-v] infile
 
 -v          Be verbose.
 
-infile      The name and path of the video file from which the original binary file
-            should be extracted.
-
-outfile     The name and path of the binary file to which the original data should be
-            restored to.
+infile      The video file to restore from. The original file is written next to
+            it under its original name (foo.mp4 -> foo.zip), even if the video was
+            renamed. If the video carries no name, the extension is dropped
+            (foo.mp4 -> foo). The path of the restored file is printed on success.
 ```
+
+Both refuse to overwrite an existing file; move or delete it first.
 
 ## Installation
 
-Copy `binary2video` and `video2binary` to a directory of your path, for example to `/usr/local/bin/`, and make them executable. Expects FFmpeg at `/usr/bin/ffmpeg`.
+Install FFmpeg (macOS: `brew install ffmpeg`, Debian/Ubuntu: `apt install ffmpeg`), then copy `binary2video` and `video2binary` to a directory in your `PATH`, for example `/usr/local/bin/`, and make them executable.
 
 ## Examples
 
 ### Basic example
 
-Encode `LICENSE` into a .webm video with default settings:
+Encode `backup.zip` into `backup.mp4` with default settings (lossless h.264):
 
-    binary2video LICENSE LICENSE.webm
+    binary2video backup.zip
 
-Decode `LICENSE_restored` from the .webm video:
+Send `backup.mp4` somewhere, then on the other side restore `backup.zip` from it:
 
-    video2binary LICENSE.webm LICENSE_restored
+    video2binary backup.mp4
 
-Verify the original file and the restored file are identical:
-
-    md5sum LICENSE LICENSE_restored
-    1ebbd3e34237af26da5dc08a4e440464  LICENSE
-    1ebbd3e34237af26da5dc08a4e440464  LICENSE_restored
+Verify the original and the restored file are identical (macOS: `md5`, Linux: `md5sum`).
 
 ### Example with parameters
 
-Encode [KeePass-2.56.zip](https://keepass.info/) into a .mp4 video with 0.5 frames
-per second, 640 x 360 pixels frame size, using the h.264 codec:
+Encode [KeePass-2.56.zip](https://keepass.info/) with 0.5 frames per second and a
+640 x 360 pixel frame size into `KeePass-2.56.mp4`:
 
-    binary2video -f 0.5 -w 640 -h 360 -c h264 KeePass-2.56.zip KeePass-2.56.zip.mp4
+    binary2video -f 0.5 -w 640 -h 360 KeePass-2.56.zip
 
-Decode `KeePass-2.56.zip_restored` from .mp4 video:
+Encode with FFV1 into `KeePass-2.56.mkv`:
 
-    video2binary KeePass-2.56.zip.mp4 KeePass-2.56.zip_restored
-
-Verify the original file and the restored file are identical:
-
-    md5sum KeePass-2.56.zip KeePass-2.56.zip_restored
-    d0c2b3155838aa7f59f35d52a5484d2e  KeePass-2.56.zip
-    d0c2b3155838aa7f59f35d52a5484d2e  KeePass-2.56.zip_restored
+    binary2video -c ffv1 KeePass-2.56.zip
 
 ## Compatibility matrix
 
 | Container vs. Codec | **h264** | **vp9** | **ffv1** | **ffv1l3** |
 |--------------------:|:--------:|:-------:|:--------:|:----------:|
-| **.mp4**            | ✓        | ✓       |          |            |
+| **.mp4**            | ✓ (default) | ✓    |          |            |
 | **.webm**           |          | ✓       |          |            |
 | **.avi**            | ✓        | ✓       | ✓        | ✓          |
 | **.mkv**            | ✓        | ✓       | ✓        | ✓          |
 
-Other containers have not been tested but may also work.
+This fork picks the container from the codec: `.mp4` for h264 and vp9, `.mkv` for ffv1 and ffv1l3.
 
 ## Internal process
 
