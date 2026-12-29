@@ -1,25 +1,58 @@
 #!/usr/bin/env bash
+# Restore a binary file from a video made by binary2video. Works on macOS and Linux.
+#
+# The file is written next to the video under its original name, which
+# binary2video stored in the gzip header (foo.mp4 -> foo.zip). If the header
+# has no name, the video's extension is simply dropped (foo.mp4 -> foo).
 
 usage_and_exit () {
-    echo "Usage: video2binary [-v] infile outfile"
-    exit $1
+    echo "Usage: video2binary [-v] infile"
+    echo "  Restores the original file (name taken from the video) next to infile"
+    exit "$1"
 }
-check_executable_or_exit() {
-    if [ ! -x $1 ]; then
-        echo "error: no $(basename $1) at $gzip"
+find_executable_or_exit() {
+    local path
+    path=$(command -v "$1")
+    if [ -z "$path" ]; then
+        echo "error: $1 not found in PATH" >&2
         exit 2
     fi
+    echo "$path"
+}
+file_size() {
+    wc -c < "$1" | tr -d ' '
+}
+file_md5() {
+    if command -v md5sum >/dev/null; then
+        md5sum "$1" | cut -d' ' -f1
+    else
+        md5 -q "$1"
+    fi
+}
+byte_at() {
+    od -An -tu1 -j "$2" -N1 "$1" | tr -d ' '
+}
+# print the original file name stored in a gzip header (FNAME), if any
+gzip_original_name() {
+    local file="$1" flags offset xlen
+    [ "$(byte_at "$file" 0)" = 31 ] && [ "$(byte_at "$file" 1)" = 139 ] || return 1
+    flags=$(byte_at "$file" 3)
+    offset=10
+    if (( flags & 4 )); then   # FEXTRA
+        xlen=$(( $(byte_at "$file" 10) + 256 * $(byte_at "$file" 11) ))
+        offset=$(( offset + 2 + xlen ))
+    fi
+    (( flags & 8 )) || return 1   # no FNAME
+    tail -c +$(( offset + 1 )) "$file" | head -c 1024 | LC_ALL=C tr '\0' '\n' | LC_ALL=C head -n 1
 }
 
-if [ \( $# -eq 1 \) -a \( "$1" = '--help' \) ]; then
-   usage_and_exit 0
+if [ $# -eq 1 ] && [ "$1" = '--help' ]; then
+    usage_and_exit 0
 fi
 
 # check needed binaries
-gzip=/usr/bin/gzip
-check_executable_or_exit $gzip
-ffmpeg=/usr/bin/ffmpeg
-check_executable_or_exit $ffmpeg
+gzip=$(find_executable_or_exit gzip) || exit 2
+ffmpeg=$(find_executable_or_exit ffmpeg) || exit 2
 
 # check parameters
 verbose=0
@@ -29,34 +62,68 @@ while getopts 'v' option; do
     ?) usage_and_exit 1;;
     esac
 done
-shift $(($OPTIND - 1))
+shift $((OPTIND - 1))
 
-if [ $# != 2 ]; then
+if [ $# != 1 ]; then
     usage_and_exit 1
 fi
-if [ ! -r "$1" ]; then
-    echo "error: file '$1' does not exist or is not readable"
+if [ ! -f "$1" ] || [ ! -r "$1" ]; then
+    echo "error: file '$1' does not exist or is not readable" >&2
     exit 4
 fi
 
-tmpfile_gzipped=$(mktemp --tmpdir video2binary.gz.XXXXXXXXXX)
-
 infile="$1"
-outfile="$2"
-pixel_format=rgb24
+dir=$(dirname "$infile")
 
-$ffmpeg -y -hide_banner -loglevel error \
-    -i "${infile}" -f rawvideo -pix_fmt rgb24 "${tmpfile_gzipped}"
-size_gzipped=$(stat --format=%s ${tmpfile_gzipped})
+tmpfile_gzipped=$(mktemp "${TMPDIR:-/tmp}/video2binary.gz.XXXXXXXXXX")
+tmpfile_out=$(mktemp "${TMPDIR:-/tmp}/video2binary.out.XXXXXXXXXX")
+trap 'rm -f "${tmpfile_gzipped}" "${tmpfile_out}"' EXIT
+
+if ! "$ffmpeg" -y -hide_banner -loglevel error \
+    -i "${infile}" -f rawvideo -pix_fmt rgb24 "${tmpfile_gzipped}"; then
+    echo "error: ffmpeg failed to read '${infile}'" >&2
+    exit 6
+fi
 if [ $verbose = 1 ]; then
-    echo "gzipped file has $size_gzipped bytes"
+    echo "gzipped file has $(file_size "${tmpfile_gzipped}") bytes"
 fi
 
-$gzip -d -c "${tmpfile_gzipped}" > "${outfile}"
-if [ $verbose = 1 ]; then
-    echo "output file has $(stat --format=%s "${outfile}") bytes"
-    echo -n "output file MD5: "
-    md5sum "${outfile}" | cut -d\  -f1
+# Work out the output name: the original name from the gzip header, reduced
+# to a bare file name so a crafted header can't write outside the directory.
+name=$(gzip_original_name "${tmpfile_gzipped}")
+name=$(basename "${name}" 2>/dev/null)
+if [ -z "$name" ] || [ "$name" = "." ] || [ "$name" = ".." ] || [ "$name" = "/" ]; then
+    base=$(basename "$infile")
+    name="${base%.*}"
+    [ -n "$name" ] || name="$base.restored"
+fi
+outfile="${dir}/${name}"
+
+if [ "$outfile" -ef "$infile" ]; then
+    echo "error: output '$outfile' would overwrite the input video" >&2
+    exit 5
+fi
+if [ -e "$outfile" ]; then
+    echo "error: '$outfile' already exists; move or delete it first" >&2
+    exit 5
 fi
 
-rm ${tmpfile_gzipped}
+# The last video frame is padded with zero bytes, so gzip may warn about
+# trailing garbage (exit 2); only exit 1 is a real error.
+gzip_errors=$("$gzip" -d -c < "${tmpfile_gzipped}" 2>&1 > "${tmpfile_out}")
+status=$?
+if [ $status = 1 ]; then
+    echo "error: '${infile}' does not contain valid binary2video data (the video may have been re-encoded lossily)" >&2
+    echo "gzip said: ${gzip_errors}" >&2
+    exit 7
+fi
+if [ $verbose = 1 ] && [ -n "$gzip_errors" ]; then
+    echo "${gzip_errors}"
+fi
+mv "${tmpfile_out}" "${outfile}"
+
+if [ $verbose = 1 ]; then
+    echo "output file has $(file_size "${outfile}") bytes"
+    echo "output file MD5: $(file_md5 "${outfile}")"
+fi
+echo "${outfile}"
